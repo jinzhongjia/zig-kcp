@@ -20,27 +20,13 @@ jobs:
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch'
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        zig-version: [0.15.1]
-        include:
-          - os: ubuntu-latest
-            zig-version: master
-          - os: macos-latest
-            zig-version: master
-          - os: windows-latest
-            zig-version: master
-        exclude:
-          # Scheduled jobs: exclude 0.15.1, only run master
-          - os: ${{ github.event_name == 'schedule' && 'ubuntu-latest' || '' }}
-            zig-version: ${{ github.event_name == 'schedule' && '0.15.1' || '' }}
-          - os: ${{ github.event_name == 'schedule' && 'macos-latest' || '' }}
-            zig-version: ${{ github.event_name == 'schedule' && '0.15.1' || '' }}
-          - os: ${{ github.event_name == 'schedule' && 'windows-latest' || '' }}
-            zig-version: ${{ github.event_name == 'schedule' && '0.15.1' || '' }}
+        zig-version: [0.17.1]
     steps:
       - name: Setup Zig
-        uses: goto-bus-stop/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: ${{ matrix.zig-version }}
 
@@ -49,3 +35,15 @@ jobs:
 
       - name: Run unit tests
         run: zig build test --summary all
+
+      - name: Run unit tests (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+      - name: Conformance with upstream ikcp.c
+        run: zig build conformance
+
+      - name: Build examples
+        run: zig build examples --summary all
+
+      - name: Network simulation
+        run: zig build sim
