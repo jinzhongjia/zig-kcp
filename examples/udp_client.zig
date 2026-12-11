@@ -1,317 +1,153 @@
+//! KCP chat room client over UDP.
+//!
+//!     zig build client -- [server_ip=127.0.0.1] [port=9999]
+//!
+//! Demonstrates `std.Io` concurrency: a `concurrent` task reads stdin and
+//! hands lines to the network loop through an `Io.Queue`, while the main
+//! task multiplexes UDP receive, KCP timers and user input.
+
 const std = @import("std");
+const Io = std.Io;
+const net = Io.net;
 const kcp = @import("kcp");
-const posix = std.posix;
-const net = std.net;
+const Session = kcp.Session;
 
-// UDP context, used for sending data in KCP output callback
-const UdpContext = struct {
-    socket: posix.socket_t,
-    server_addr: posix.sockaddr,
-    server_len: posix.socklen_t,
-};
+const conv = @import("udp_server.zig").conv;
+const heartbeat_ms = 1_000;
 
-// Message queue for passing user input between threads
-const MessageQueue = struct {
-    const Self = @This();
-    const Message = struct {
-        data: [2048]u8,
-        len: usize,
-    };
+const Line = struct {
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
 
-    queue: std.ArrayList(Message),
-    mutex: std.Thread.Mutex,
-    allocator: std.mem.Allocator,
-
-    fn init(allocator: std.mem.Allocator) Self {
-        return .{
-            .queue = std.ArrayList(Message){},
-            .mutex = std.Thread.Mutex{},
-            .allocator = allocator,
-        };
-    }
-
-    fn deinit(self: *Self) void {
-        self.queue.deinit(self.allocator);
-    }
-
-    fn push(self: *Self, msg: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        var message = Message{
-            .data = undefined,
-            .len = msg.len,
-        };
-        @memcpy(message.data[0..msg.len], msg);
-        try self.queue.append(self.allocator, message);
-    }
-
-    fn pop(self: *Self) ?Message {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        if (self.queue.items.len == 0) return null;
-        return self.queue.orderedRemove(0);
+    fn slice(l: *const Line) []const u8 {
+        return l.buf[0..l.len];
     }
 };
 
-// Input thread context
-const InputThreadContext = struct {
-    msg_queue: *MessageQueue,
-    running: *std.atomic.Value(bool),
+/// KCP output: datagrams go to the server.
+const Uplink = struct {
+    io: Io,
+    socket: net.Socket,
+    server: net.IpAddress,
+
+    fn send(u: *Uplink, packet: []const u8) !void {
+        try u.socket.send(u.io, &u.server, packet);
+    }
 };
 
-// KCP output callback function: called when KCP needs to send data
-fn kcpOutput(buf: []const u8, k: *kcp.Kcp, user: ?*anyopaque) !i32 {
-    _ = k;
-    const ctx = @as(*UdpContext, @ptrCast(@alignCast(user.?)));
-
-    const sent = try posix.sendto(
-        ctx.socket,
-        buf,
-        0,
-        &ctx.server_addr,
-        ctx.server_len,
-    );
-
-    return @intCast(sent);
-}
-
-// Get current timestamp in milliseconds
-fn getCurrentMs() u32 {
-    const ns = std.time.nanoTimestamp();
-    return @truncate(@as(u64, @intCast(@divTrunc(ns, 1_000_000))));
-}
-
-// Input thread function: blocking read from stdin
-fn inputThread(ctx: *InputThreadContext) void {
-    // Use File.read to directly read from stdin
-    const stdin_file = std.fs.File.stdin();
-
-    var line_buffer: [2048]u8 = undefined;
-    var line_pos: usize = 0;
-
-    while (ctx.running.load(.seq_cst)) {
-        // Read one byte
-        var byte_buf: [1]u8 = undefined;
-        const n = stdin_file.read(&byte_buf) catch |err| {
-            // Only exit on EOF
-            if (err == error.EndOfStream) {
-                std.debug.print("\n[Input thread] Stdin closed (EOF)\n", .{});
-                ctx.running.store(false, .seq_cst);
-                break;
-            }
-            // Continue on other errors
-            std.debug.print("[Input thread] Read error: {}, continuing...\n", .{err});
-            std.Thread.sleep(100_000_000); // Sleep 100ms and retry
-            continue;
-        };
-
-        if (n == 0) {
-            // EOF
-            std.debug.print("\n[Input thread] Stdin EOF (0 bytes)\n", .{});
-            ctx.running.store(false, .seq_cst);
-            break;
-        }
-
-        const byte = byte_buf[0];
-
-        if (byte == '\n') {
-            // Remove \r on Windows
-            const line_end = if (line_pos > 0 and line_buffer[line_pos - 1] == '\r')
-                line_pos - 1
-            else
-                line_pos;
-
-            const line = line_buffer[0..line_end];
-
-            if (line.len > 0) {
-                ctx.msg_queue.push(line) catch |err| {
-                    std.debug.print("[Input thread] Queue push error: {}\n", .{err});
-                };
-            }
-            line_pos = 0;
-        } else if (line_pos < line_buffer.len) {
-            line_buffer[line_pos] = byte;
-            line_pos += 1;
-        }
+/// Runs concurrently with the network loop. Closes the queue on EOF.
+fn readStdin(io: Io, lines: *Io.Queue(Line)) void {
+    defer lines.close(io);
+    var buf: [1024]u8 = undefined;
+    var stdin = Io.File.stdin().reader(io, &buf);
+    while (true) {
+        const raw = stdin.interface.takeDelimiter('\n') catch |err| switch (err) {
+            error.StreamTooLong => continue, // skip absurdly long lines
+            error.ReadFailed => return,
+        } orelse return;
+        const text = std.mem.trimEnd(u8, raw, "\r");
+        var line: Line = .{ .len = @min(text.len, 1024) };
+        @memcpy(line.buf[0..line.len], text[0..line.len]);
+        lines.putOne(io, line) catch return; // closed or canceled
     }
-
-    std.debug.print("[Input thread] Exiting\n", .{});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
-
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     const host = if (args.len > 1) args[1] else "127.0.0.1";
-    const port: u16 = if (args.len > 2)
-        try std.fmt.parseInt(u16, args[2], 10)
-    else
-        9999;
+    const port = if (args.len > 2) try std.fmt.parseInt(u16, args[2], 10) else 9999;
 
-    // Create UDP socket
-    const socket = try posix.socket(
-        posix.AF.INET,
-        posix.SOCK.DGRAM,
-        posix.IPPROTO.UDP,
+    const server = try net.IpAddress.resolve(io, host, port);
+    const local: net.IpAddress = switch (server) {
+        .ip4 => .{ .ip4 = .unspecified(0) },
+        .ip6 => .{ .ip6 = .unspecified(0) },
+    };
+    var uplink: Uplink = .{
+        .io = io,
+        .socket = try local.bind(io, .{ .mode = .dgram }),
+        .server = server,
+    };
+    defer uplink.socket.close(io);
+
+    var session: Session = try .init(init.gpa, conv, .{
+        .mode = .fast,
+        .snd_wnd = 128,
+        .rcv_wnd = 128,
+        .output = .init(&uplink, Uplink.send),
+    });
+    defer session.deinit();
+
+    var line_storage: [8]Line = undefined;
+    var lines: Io.Queue(Line) = .init(&line_storage);
+    var stdin_task = try io.concurrent(readStdin, .{ io, &lines });
+    defer stdin_task.cancel(io);
+
+    std.debug.print(
+        "connecting to {f} ... type a message, or /list, /rename <name>, /quit\n",
+        .{server},
     );
-    defer posix.close(socket);
+    _ = try session.send("/ping");
 
-    // Resolve server address
-    const addr_list = try net.getAddressList(allocator, host, port);
-    defer addr_list.deinit();
-
-    if (addr_list.addrs.len == 0) {
-        std.debug.print("Failed to resolve host: {s}\n", .{host});
-        return error.HostNotFound;
-    }
-
-    const server_addr = addr_list.addrs[0];
-
-    // Initialize UDP context
-    var udp_ctx = UdpContext{
-        .socket = socket,
-        .server_addr = server_addr.any,
-        .server_len = server_addr.getOsSockLen(),
-    };
-
-    // Create KCP instance (conv=1234, must match server)
-    const conv: u32 = 1234;
-    const kcp_inst = try kcp.create(allocator, conv, &udp_ctx);
-    defer kcp.release(kcp_inst);
-
-    // Set KCP output callback
-    kcp.setOutput(kcp_inst, &kcpOutput);
-
-    // Set to fast mode: low latency, suitable for real-time applications
-    // nodelay=1, interval=10ms, resend=2, nc=1
-    kcp.setNodelay(kcp_inst, 1, 10, 2, 1);
-
-    // Set window size
-    kcp.wndsize(kcp_inst, 128, 128);
-
-    std.debug.print("KCP initialized (conv={d}, fast mode)\n", .{conv});
-    std.debug.print("\n=== KCP Chat Room Client ===\n", .{});
-    std.debug.print("Commands:\n", .{});
-    std.debug.print("  /list        - List all online users\n", .{});
-    std.debug.print("  /rename NAME - Change your username\n", .{});
-    std.debug.print("  /quit        - Disconnect from chat\n", .{});
-    std.debug.print("\nConnecting to server...\n\n", .{});
-
-    // Create message queue
-    var msg_queue = MessageQueue.init(allocator);
-    defer msg_queue.deinit();
-
-    // Create running flag
-    var running = std.atomic.Value(bool).init(true);
-
-    // Create input thread context
-    var input_ctx = InputThreadContext{
-        .msg_queue = &msg_queue,
-        .running = &running,
-    };
-
-    // Start input thread
-    const thread = try std.Thread.spawn(.{}, inputThread, .{&input_ctx});
-    thread.detach(); // Detach thread, no need to wait when main thread exits
-    defer {
-        running.store(false, .seq_cst);
-    }
-
-    var recv_buf: [2048]u8 = undefined;
-    var kcp_recv_buf: [2048]u8 = undefined;
-    var last_update = getCurrentMs();
-    var last_heartbeat = getCurrentMs();
-
-    // Immediately send initialization packet to let server know we're connected
-    _ = try kcp.send(kcp_inst, "__INIT__");
-    try kcp.update(kcp_inst, getCurrentMs());
-
-    // Wait for input thread to start
-    std.Thread.sleep(10_000_000); // 10ms
-
-    std.debug.print("> ", .{});
-
-    // Main loop: handle network I/O and send user messages
-    while (running.load(.seq_cst)) {
-        const current = getCurrentMs();
-
-        // Periodically update KCP state machine
-        if (current >= last_update) {
-            try kcp.update(kcp_inst, current);
-            last_update = kcp.check(kcp_inst, current);
-        }
-
-        // Heartbeat: send every 200 milliseconds
-        if (current - last_heartbeat >= 200) {
-            _ = try kcp.send(kcp_inst, "__HEARTBEAT__");
-            last_heartbeat = current;
-        }
-
-        // Check if there are user input messages to send
-        if (msg_queue.pop()) |message| {
-            const msg_data = message.data[0..message.len];
-
-            // Check if it's a quit command
-            if (std.mem.eql(u8, msg_data, "/quit")) {
-                std.debug.print("Goodbye!\n", .{});
-                running.store(false, .seq_cst);
-                break;
-            }
-
-            // Send message
-            _ = try kcp.send(kcp_inst, msg_data);
-
-            // Only display "You:" for non-command messages
-            if (!std.mem.startsWith(u8, msg_data, "/")) {
-                std.debug.print("You: {s}\n", .{msg_data});
-            }
-            std.debug.print("> ", .{});
-
-            // Immediately update KCP to send message
-            try kcp.update(kcp_inst, current);
-            last_update = kcp.check(kcp_inst, current);
-        }
-
-        // Try to receive data from UDP socket (non-blocking)
-        const received = posix.recvfrom(
-            socket,
-            &recv_buf,
-            posix.MSG.DONTWAIT,
-            null,
-            null,
-        ) catch |err| blk: {
-            if (err != error.WouldBlock) {
-                return err;
-            }
-            break :blk 0;
+    var buf: [65536]u8 = undefined;
+    var last_heartbeat = kcp.now(io);
+    var wait: u32 = 0;
+    var quitting = false;
+    while (true) {
+        // 1. Network: wait for a datagram, at most until KCP needs servicing.
+        const timeout: Io.Timeout = .{
+            .duration = .{ .raw = .fromMilliseconds(wait), .clock = .awake },
         };
-
-        if (received > 0) {
-            // Feed UDP data into KCP
-            _ = try kcp.input(kcp_inst, recv_buf[0..received]);
-
-            // Try to receive application-layer data from KCP
-            while (true) {
-                const kcp_len = kcp.recv(kcp_inst, &kcp_recv_buf) catch |err| {
-                    if (err == error.NoData) break;
-                    return err;
-                };
-
-                const msg = kcp_recv_buf[0..@intCast(kcp_len)];
-                // Clear current line prompt, display message, then redisplay prompt
-                std.debug.print("\r{s}\n> ", .{msg});
-            }
+        if (uplink.socket.receiveTimeout(io, &buf, timeout)) |msg| {
+            if (msg.from.eql(&server)) session.input(msg.data) catch |err| {
+                std.debug.print("! dropped bad packet: {t}\n", .{err});
+            };
+        } else |err| switch (err) {
+            error.Timeout => {},
+            else => |e| return e,
         }
 
-        // Brief sleep to avoid CPU spinning (1ms)
-        std.Thread.sleep(1_000_000);
-    }
+        // 2. Deliver complete messages.
+        while (session.recv(&buf)) |n| {
+            std.debug.print("{s}\n", .{buf[0..n]});
+        } else |err| switch (err) {
+            error.NoData => {},
+            error.BufferTooSmall => unreachable, // buf holds any message
+        }
 
-    std.debug.print("\nClient closed.\n", .{});
+        // 3. User input, without blocking.
+        var pending: [8]Line = undefined;
+        const got = lines.get(io, &pending, 0) catch |err| switch (err) {
+            error.Closed => blk: {
+                quitting = true; // stdin EOF
+                break :blk 0;
+            },
+            error.Canceled => return err,
+        };
+        for (pending[0..got]) |*line| {
+            if (line.len == 0) continue;
+            _ = try session.send(line.slice());
+            if (std.mem.eql(u8, line.slice(), "/quit")) quitting = true;
+        }
+
+        // 4. Timers.
+        const now = kcp.now(io);
+        if (Session.timeDiff(now, last_heartbeat) >= heartbeat_ms) {
+            _ = try session.send("/ping");
+            last_heartbeat = now;
+        }
+        try session.update(now);
+        if (session.isDead()) {
+            std.debug.print("connection lost\n", .{});
+            return;
+        }
+        if (quitting) {
+            try session.flush();
+            std.debug.print("bye\n", .{});
+            return;
+        }
+        // Wake up at least every 50ms to pick up typed lines.
+        wait = @min(50, @as(u32, @intCast(@max(0, Session.timeDiff(session.check(now), now)))));
+    }
 }

@@ -55,4 +55,41 @@ pub fn build(b: *std.Build) void {
         run.addPassthruArgs();
         b.step(tool.step, tool.desc).dependOn(&run.step);
     }
+
+    // UDP chat examples: zig build server -- [port] / zig build client -- [host] [port]
+    const Example = struct {
+        name: []const u8,
+        step: []const u8,
+        desc: []const u8,
+    };
+    const examples = [_]Example{
+        .{
+            .name = "udp_server",
+            .step = "server",
+            .desc = "Run the UDP chat server example",
+        },
+        .{
+            .name = "udp_client",
+            .step = "client",
+            .desc = "Run the UDP chat client example",
+        },
+    };
+    const examples_step = b.step("examples", "Build the examples");
+    inline for (examples) |example| {
+        const exe = b.addExecutable(.{
+            .name = example.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/" ++ example.name ++ ".zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "kcp", .module = kcp }},
+            }),
+        });
+        const install = b.addInstallArtifact(exe, .{});
+        examples_step.dependOn(&install.step);
+
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(example.step, example.desc).dependOn(&run.step);
+    }
 }
