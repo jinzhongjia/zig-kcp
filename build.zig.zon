@@ -1,6 +1,6 @@
 .{
     .name = .kcp,
-    .version = "0.2.0",
+    .version = "1.0.0",
     .fingerprint = 0xa516b48ba14c5a67,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
