@@ -56,6 +56,36 @@ pub fn build(b: *std.Build) void {
         b.step(tool.step, tool.desc).dependOn(&run.step);
     }
 
+    // zig build conformance: differential test against upstream ikcp.c
+    {
+        const conformance = b.createModule(.{
+            .root_source_file = b.path("conformance/conformance.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+            // ikcp.c is the reference oracle, not code under test. Its
+            // container_of macro (`&((T*)0)->member`) is technically UB and
+            // trips UBSan, so don't sanitize the C side. Zig safety stays on.
+            .sanitize_c = .off,
+            .imports = &.{.{ .name = "kcp", .module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = .ReleaseSafe,
+            }) }},
+        });
+        conformance.addIncludePath(b.path("vendor/ikcp"));
+        conformance.addCSourceFiles(.{
+            .root = b.path("."),
+            .files = &.{ "vendor/ikcp/ikcp.c", "conformance/shim.c" },
+            .flags = &.{"-std=c99"},
+        });
+        const exe = b.addExecutable(.{ .name = "conformance", .root_module = conformance });
+        b.step(
+            "conformance",
+            "Check bit-for-bit equivalence with upstream ikcp.c",
+        ).dependOn(&b.addRunArtifact(exe).step);
+    }
+
     // UDP chat examples: zig build server -- [port] / zig build client -- [host] [port]
     const Example = struct {
         name: []const u8,

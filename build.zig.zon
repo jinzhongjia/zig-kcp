@@ -9,6 +9,8 @@
         "build.zig.zon",
         "src",
         "bench",
+        "conformance",
+        "vendor",
         "examples",
         "README.md",
     },
