@@ -15,4 +15,44 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = kcp });
     const test_step = b.step("test", "Run unit tests (add --fuzz to fuzz)");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // Benchmarks and network simulation always run optimized.
+    const Tool = struct {
+        name: []const u8,
+        path: []const u8,
+        step: []const u8,
+        desc: []const u8,
+    };
+    const tools = [_]Tool{
+        .{
+            .name = "bench",
+            .path = "bench/bench.zig",
+            .step = "bench",
+            .desc = "Run micro benchmarks",
+        },
+        .{
+            .name = "sim",
+            .path = "bench/sim.zig",
+            .step = "sim",
+            .desc = "Simulate KCP modes over a lossy network",
+        },
+    };
+    inline for (tools) |tool| {
+        const exe = b.addExecutable(.{
+            .name = tool.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(tool.path),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{.{ .name = "kcp", .module = b.createModule(.{
+                    .root_source_file = b.path("src/root.zig"),
+                    .target = target,
+                    .optimize = .ReleaseFast,
+                }) }},
+            }),
+        });
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(tool.step, tool.desc).dependOn(&run.step);
+    }
 }
