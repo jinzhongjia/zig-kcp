@@ -1,325 +1,154 @@
-# KCP - A Fast and Reliable ARQ Protocol (Zig Implementation)
+# zig-kcp
 
 English | [简体中文](README.zh-CN.md)
 
-A Zig implementation of the KCP protocol, based on the original C implementation by skywind3000.
+A [KCP](https://github.com/skywind3000/kcp) implementation in Zig: a fast, reliable ARQ protocol that typically delivers 30–40% lower average latency than TCP, at the cost of some extra bandwidth.
 
-## Introduction
+**Requires Zig 0.17.** Protocol behaviour is **bit-for-bit identical** to upstream `ikcp.c`. A differential test runs both implementations through the same simulated network and compares every emitted datagram (see [Conformance](#conformance)).
 
-KCP is a fast and reliable ARQ (Automatic Repeat reQuest) protocol that offers significant advantages over TCP:
+## Highlights
 
-- 30-40% average RTT reduction compared to TCP
-- 3x reduction in maximum RTT
-- Lightweight, modular implementation
+- **Sans-IO core.** `Session` never touches sockets or clocks. You feed it datagrams and timestamps; it hands datagrams to your `Output`. That makes it usable with any transport and any `std.Io` implementation, and fully deterministic to test.
+- **O(1) windows.** The send and receive windows are ring buffers indexed by sequence number. Selective ACKs and out-of-order inserts take constant time instead of a list scan. Payload buffers are pooled.
+- **Typed API.** Error sets instead of `-1/-2/-3`. Mode presets instead of four magic integers. A type-safe `Output.init(ctx, fn)` instead of `?*anyopaque` casts. The wire header is a `packed struct(u192)`.
+- **Hardened.** RTT samples and RTO back-off are clamped, so hostile packets can't overflow anything. Allocation failure never leaks or corrupts state (verified with `checkAllAllocationFailures`). `input` is coverage-guided fuzzed with `std.testing.fuzz`.
 
-## Features
+## Install
 
-- ✅ Complete ARQ protocol implementation
-- ✅ Fast retransmission mechanism
-- ✅ Congestion control
-- ✅ Window management
-- ✅ RTT calculation
-- ✅ Memory safety (Zig feature)
-- ✅ No unsafe code
-- ✅ 59 unit tests (100% API coverage)
-- ✅ Performance benchmarks
-
-## Quick Start
-
-### Installation
-
-```bash
-# Clone the repository
-git clone https://github.com/yourusername/zig-kcp.git
-cd zig-kcp
-
-# Run tests
-zig build test
-
-# Run benchmarks
-zig build bench
+```sh
+zig fetch --save git+https://github.com/jinzhongjia/zig-kcp
 ```
 
-### Basic Usage
+```zig
+// build.zig
+const kcp = b.dependency("kcp", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("kcp", kcp.module("kcp"));
+```
+
+## Usage
 
 ```zig
 const std = @import("std");
 const kcp = @import("kcp");
 
-// 1. Define output callback function (for sending underlying packets)
-fn outputCallback(buf: []const u8, k: *kcp.Kcp, user: ?*anyopaque) !i32 {
-    // Send data via UDP socket
-    // This is just an example
-    return @as(i32, @intCast(buf.len));
-}
+const Udp = struct {
+    io: std.Io,
+    socket: std.Io.net.Socket,
+    peer: std.Io.net.IpAddress,
 
-pub fn main() !void {
-    const allocator = std.heap.page_allocator;
+    fn send(udp: *Udp, packet: []const u8) !void {
+        try udp.socket.send(udp.io, &udp.peer, packet);
+    }
+};
 
-    // 2. Create KCP instance
-    const conv: u32 = 0x12345678; // Conversation ID, must be same for both peers
-    const kcp_inst = try kcp.create(allocator, conv, null);
-    defer kcp.release(kcp_inst);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    var udp: Udp = .{ ... };
 
-    // 3. Set output callback
-    kcp.setOutput(kcp_inst, &outputCallback);
+    // Both peers must use the same conversation id.
+    var session: kcp.Session = try .init(init.gpa, 0x1234, .{
+        .mode = .fast,
+        .output = .init(&udp, Udp.send),
+    });
+    defer session.deinit();
 
-    // 4. Configure KCP (optional)
-    // Parameters: nodelay, interval, resend, nc
-    // Normal mode: setNodelay(0, 40, 0, 0)
-    // Fast mode: setNodelay(1, 10, 2, 1)
-    kcp.setNodelay(kcp_inst, 1, 10, 2, 1);
+    _ = try session.send("hello");
 
-    // 5. Send data
-    const message = "Hello, KCP!";
-    _ = try kcp.send(kcp_inst, message);
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        // Wait for a datagram, but no longer than KCP's next deadline.
+        const now = kcp.now(io);
+        const wait = kcp.timeDiff(session.check(now), now);
+        const timeout: std.Io.Timeout = .{
+            .duration = .{ .raw = .fromMilliseconds(wait), .clock = .awake },
+        };
+        if (udp.socket.receiveTimeout(io, &buf, timeout)) |msg| {
+            try session.input(msg.data);
+        } else |err| if (err != error.Timeout) return err;
 
-    // 6. Update periodically (e.g., every 10ms)
-    const current = @as(u32, @intCast(std.time.milliTimestamp()));
-    try kcp.update(kcp_inst, current);
+        try session.update(kcp.now(io));
 
-    // 7. Call input when receiving underlying packets
-    // const data = ...; // Data received from UDP socket
-    // _ = try kcp.input(kcp_inst, data);
-
-    // 8. Read received data
-    var buffer: [1024]u8 = undefined;
-    const len = try kcp.recv(kcp_inst, &buffer);
-    if (len > 0) {
-        std.debug.print("Received: {s}\n", .{buffer[0..@as(usize, @intCast(len))]});
+        while (session.recv(&buf)) |n| {
+            std.debug.print("got: {s}\n", .{buf[0..n]});
+        } else |_| {}
     }
 }
 ```
 
-## API Documentation
+See [`examples/`](examples) for a complete multi-user UDP chat server and client.
 
-### Creation and Destruction
+## API
 
-#### `create(allocator, conv, user)`
+| | |
+|---|---|
+| `Session.init(gpa, conv, options)` / `deinit()` | Create or destroy a control block. `Options`: `output`, `mode`, `mtu`, `snd_wnd`, `rcv_wnd`, `stream`. The value can be moved freely. |
+| `send(data) !usize` | Queue a message. It is fragmented into at most 127 segments (`maxMessageSize()`). Errors: `EmptyData`, `MessageTooLarge`, `OutOfMemory`. A failed send leaves the queue unchanged. |
+| `recv(buf) !usize` | Read the next complete message. Errors: `NoData`, `BufferTooSmall` (see `peekSize()`). |
+| `input(packet) !void` | Feed a received datagram. Errors: `Truncated`, `ConvMismatch`, `InvalidCommand`, `OutOfMemory`. |
+| `update(now_ms)` | Drive timers and flush. Call it at the time returned by `check(now_ms)`, or every `interval`. |
+| `flush()` | Send pending ACKs and data immediately. |
+| `setMode(mode)` / `setMtu(mtu)` / `setWindow(snd, rcv)` | Reconfigure at runtime. |
+| `waitSnd()`, `peekSize()`, `isDead()` | Introspection. |
+| `kcp.now(io)` | Monotonic milliseconds from `std.Io`, as KCP's wrapping `u32` clock. |
+| `kcp.peekConv(packet)` | Read the conversation id of a raw datagram (for demultiplexing). |
+| `kcp.Header` | The 24-byte wire header (`encode` / `decode`). |
 
-Create a KCP instance
+### Modes
 
-- `allocator`: Memory allocator
-- `conv`: Conversation ID, must be the same for both communicating peers
-- `user`: User-defined data pointer (optional)
+| Preset | Equivalent `ikcp_nodelay` | Use for |
+|---|---|---|
+| `.default` | `(0, 100, 0, 0)` | ikcp defaults |
+| `.normal` | `(0, 40, 0, 0)` | Throughput, TCP-like back-off |
+| `.fast` | `(1, 20, 2, 1)` | Interactive traffic |
+| `.turbo` | `(1, 10, 2, 1)` | Lowest latency |
 
-#### `release(kcp)`
+Or build your own: `.{ .nodelay = .aggressive, .interval = 10, .fast_resend = 2, .congestion_control = false }`.
 
-Release the KCP instance and its resources
+## Build steps
 
-### Configuration Functions
-
-#### `setOutput(kcp, callback)`
-
-Set the output callback function, which KCP uses to send underlying packets
-
-```zig
-fn callback(buf: []const u8, kcp: *Kcp, user: ?*anyopaque) !i32
+```sh
+zig build test                 # unit + behaviour tests on a simulated lossy network
+zig build test --fuzz          # coverage-guided fuzzing of the input path
+zig build conformance          # differential test against upstream ikcp.c
+zig build bench                # micro benchmarks (ReleaseFast)
+zig build sim -- 5 60 125      # compare modes: loss%, rtt min/max, deterministic virtual time
+zig build server -- 9999       # chat server example
+zig build client -- 127.0.0.1 9999
 ```
 
-#### `setNodelay(kcp, nodelay, interval, resend, nc)`
-
-Configure KCP working mode
-
-- `nodelay`: 0=disabled (default), 1=enabled
-- `interval`: Internal update interval (milliseconds), default 100ms
-- `resend`: Fast retransmission trigger count, 0=disabled (default)
-- `nc`: 0=normal congestion control (default), 1=disable congestion control
-
-**Recommended configurations:**
-
-- Normal mode: `setNodelay(0, 40, 0, 0)`
-- Fast mode: `setNodelay(1, 20, 2, 1)`
-- Turbo mode: `setNodelay(1, 10, 2, 1)`
-
-#### `setMtu(kcp, mtu)`
-
-Set MTU size, default 1400 bytes
-
-#### `wndsize(kcp, sndwnd, rcvwnd)`
-
-Set send and receive window sizes
-
-- `sndwnd`: Send window, default 32
-- `rcvwnd`: Receive window, default 128
-
-### Data Transfer
-
-#### `send(kcp, buffer)`
-
-Send data
-
-- Return value: Returns the number of bytes sent on success, negative on error
-
-#### `recv(kcp, buffer)`
-
-Receive data
-
-- Return value: Returns the number of bytes received on success, negative on error
-  - `-1`: Receive queue is empty
-  - `-2`: Incomplete packet
-  - `-3`: Buffer too small
-
-#### `input(kcp, data)`
-
-Input underlying packet data into KCP (e.g., data received from UDP)
-
-### Update and Check
-
-#### `update(kcp, current)`
-
-Update KCP state, should be called periodically (recommended: 10-100ms)
-
-- `current`: Current timestamp (milliseconds)
-
-#### `check(kcp, current)`
-
-Check when to call update next
-
-- Return value: Timestamp for the next update (milliseconds)
-
-### Other Functions
-
-#### `flush(kcp)`
-
-Immediately flush pending data
-
-#### `peeksize(kcp)`
-
-Get the size of the next message in the receive queue
-
-#### `waitsnd(kcp)`
-
-Get the number of packets waiting to be sent
-
-#### `getconv(data)`
-
-Extract conversation ID from a packet
-
-## Build and Test
-
-```bash
-# Run unit tests
-zig build test
-
-# Run performance benchmarks (fast, suitable for CI)
-zig build bench
-
-# Run integration tests with network simulation (slow, for manual testing)
-zig build perf
-
-# View detailed test output
-zig build test --summary all
-```
-
-## How It Works
-
-KCP is an ARQ (Automatic Repeat reQuest) protocol operating at the application layer, designed to work with unreliable transport protocols like UDP.
-
-### Basic Flow
-
-1. **Sender:**
-   - Call `send()` to queue data
-   - Call `update()` to trigger KCP processing
-   - KCP sends packets via the output callback
-
-2. **Receiver:**
-   - Call `input()` when receiving packets from UDP
-   - Call `recv()` to read reassembled data
-
-3. **Timer:**
-   - Periodically call `update()` to handle retransmissions, ACKs, etc.
-
-### Protocol Header (24 bytes)
+## Wire format
 
 ```
-0               4       5       6       8       12      16      20      24
-+---------------+-------+-------+-------+-------+-------+-------+-------+
-|     conv      |  cmd  |  frg  |  wnd  |   ts  |   sn  |  una  |  len  |
-+---------------+-------+-------+-------+-------+-------+-------+-------+
+0               4       5       6       8 (bytes)
++---------------+-------+-------+-------+
+|     conv      |  cmd  |  frg  |  wnd  |
++---------------+-------+-------+-------+   8
+|      ts       |      sn       |
++---------------+---------------+          16
+|      una      |      len      |
++---------------+---------------+          24
 ```
 
-- `conv`: Conversation ID (4 bytes)
-- `cmd`: Command type (1 byte): PUSH, ACK, WASK, WINS
-- `frg`: Fragment number (1 byte)
-- `wnd`: Window size (2 bytes)
-- `ts`: Timestamp (4 bytes)
-- `sn`: Sequence number (4 bytes)
-- `una`: Unacknowledged sequence number (4 bytes)
-- `len`: Data length (4 bytes)
+All fields are little-endian. `cmd` is one of `push` (81), `ack` (82), `wask` (83) or `wins` (84).
 
-## Performance Tuning
+## Conformance
 
-1. **Reduce latency:**
-   - Use `setNodelay(1, 10, 2, 1)` configuration
-   - Decrease `interval` parameter
-   - Enable fast retransmission
+`zig build conformance` compiles upstream `ikcp.c`, vendored unmodified in [`vendor/ikcp`](vendor/ikcp) at commit [`b1a7a21`](https://github.com/skywind3000/kcp/commit/b1a7a2101dcbb96017681a500d6b82bbe5a88766). It runs the C code and this library through the same simulated network with the same random seed. There are 54 scenarios: echo RTT tests in every mode, plus bidirectional bulk transfer of random 1 B–4 KiB messages in message and stream mode, each at 0/5/10% loss with jittery latency.
 
-2. **Increase throughput:**
-   - Increase send/receive window sizes
-   - Increase MTU (if network supports)
-   - Disable congestion control (in controlled network environments)
+A scenario passes only if both sides emit exactly the same datagrams (hashed) and deliver exactly the same bytes. The loss and latency of every datagram are drawn from the shared RNG, so even a one-byte difference changes everything after it.
 
-3. **Reduce CPU usage:**
-   - Increase `interval` parameter appropriately
-   - Use `check()` to optimize `update()` call frequency
+Note on the classic numbers in ikcp's README (default mode, avg RTT ≈ 740ms): current upstream C code produces roughly 1.8–4.7s in default mode under the same 10%-round-trip-loss model, and this library matches it exactly.
 
-## Test Coverage
+## Differences from ikcp.c
 
-- ✅ 59 unit tests
-- ✅ 100% API coverage
-- ✅ Fuzz testing (random input, malformed packets)
-- ✅ Stress testing (large data, multiple packets)
-- ✅ Boundary testing (edge values, wraparound)
-- ✅ Performance benchmarks
+These only concern inputs the conformance test does not exercise:
 
-### Test Categories
-
-| Category           | Count | Coverage                                      |
-| ------------------ | ----- | --------------------------------------------- |
-| Basic Functions    | 9     | Encode/decode, utilities, create/release      |
-| Configuration      | 6     | MTU, window, nodelay, stream mode             |
-| Error Handling     | 5     | Invalid conv, corrupted data, buffer issues   |
-| ARQ Mechanisms     | 5     | Timeout retransmission, fast retransmission   |
-| Fragmentation      | 2     | Large data, multi-fragment reassembly         |
-| Advanced Features  | 3     | Window probe, flush, window full              |
-| Fuzz Testing       | 3     | Random input, malformed packets, edge values  |
-| Stress Testing     | 3     | Many small packets, large data, bidirectional |
-| Boundary Testing   | 8     | MTU, window, sequence wraparound              |
-| Dead Link          | 2     | Complete loss, gradual retransmission         |
-| Receive Window     | 3     | Window full, flow control, zero window        |
-| RTT Testing        | 2     | RTT calculation, delay variation              |
-| Congestion Control | 2     | ssthresh adjustment, slow start               |
-| Timestamp          | 2     | Wraparound, time jump                         |
-| Interval           | 3     | Update frequency, flush timing                |
-| Nodelay Modes      | 3     | Normal, fast, comparison                      |
-
-## Differences from Original C Implementation
-
-1. **Memory Management:**
-   - Uses Zig's Allocator for memory management
-   - All resources managed automatically via defer
-
-2. **Data Structures:**
-   - Uses `ArrayList` instead of C linked lists
-   - Cleaner memory layout
-
-3. **Type Safety:**
-   - Strong type system prevents type conversion errors
-   - Compile-time overflow checking
-
-4. **Error Handling:**
-   - Uses Zig's error union types
-   - Explicit error propagation
-
-5. **Modularity:**
-   - Code split into multiple modules (types, utils, codec, control, protocol)
-   - Clearer code organization
+- `send("")` returns `error.EmptyData` (C queues an empty message).
+- MTU is limited to `[50, 65535]`, and windows to 65535 (the header's `wnd` field is 16 bits).
+- RTT samples are clamped to `rto_max` and RTO back-off saturates instead of wrapping.
+- Duplicate segments are dropped before any allocation.
+- The pluggable congestion-control hooks (`ikcp_setcc`) are not implemented.
 
 ## License
 
-This implementation is based on the original KCP protocol by skywind3000.
-
-## References
-
-- [Original KCP Repository](https://github.com/skywind3000/kcp)
+Based on the original KCP protocol by skywind3000.

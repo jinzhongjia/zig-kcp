@@ -1,301 +1,154 @@
-# KCP - Zig 实现
+# zig-kcp
 
 [English](README.md) | 简体中文
 
-这是 KCP 协议的 Zig 语言实现，基于 skywind3000 的原始 C 实现。
+[KCP](https://github.com/skywind3000/kcp) 协议的 Zig 实现：一个快速可靠的 ARQ 协议，以少量额外带宽为代价，平均延迟通常比 TCP 低 30%–40%。
 
-## 简介
+**需要 Zig 0.17。** 协议行为与上游 `ikcp.c` **逐比特一致**：差分测试会让两个实现跑过同一个模拟网络，并比较发出的每一个数据报（见[一致性测试](#一致性测试)）。
 
-KCP 是一个快速可靠的 ARQ 协议，相比 TCP 具有以下特点：
+## 亮点
 
-- 平均 RTT 降低 30%-40%
-- 最大 RTT 降低三倍
-- 轻量级，模块化实现
+- **Sans-IO 核心**：`Session` 不接触 socket 和时钟。你提供数据报和时间戳，它把要发送的数据报交给你的 `Output`。因此可以搭配任意传输层和任意 `std.Io` 实现，测试也完全确定。
+- **O(1) 窗口**：发送和接收窗口都是按序号索引的环形缓冲区，选择性 ACK 和乱序插入都是常数时间，不再线性扫描。载荷缓冲区会被池化复用。
+- **类型化 API**：用错误集合代替 `-1/-2/-3`，用模式预设代替四个魔法整数，用类型安全的 `Output.init(ctx, fn)` 代替 `?*anyopaque` 强转。线上包头是一个 `packed struct(u192)`。
+- **健壮**：RTT 采样和 RTO 退避都做了钳制，恶意数据包无法造成溢出。内存分配失败不会泄漏或破坏状态（经 `checkAllAllocationFailures` 验证）。`input` 路径使用 `std.testing.fuzz` 做覆盖率引导的模糊测试。
 
-## 特性
+## 安装
 
-- ✅ 完整的 ARQ 协议实现
-- ✅ 快速重传机制
-- ✅ 拥塞控制
-- ✅ 窗口管理
-- ✅ RTT 计算
-- ✅ 内存安全（Zig 特性）
-- ✅ 无 unsafe 代码
-- ✅ 59 个单元测试（100% API 覆盖）
-- ✅ 性能基准测试
-
-## 快速开始
-
-### 安装
-
-```bash
-# 克隆仓库
-git clone https://github.com/yourusername/zig-kcp.git
-cd zig-kcp
-
-# 运行测试
-zig build test
-
-# 运行性能测试
-zig build bench
+```sh
+zig fetch --save git+https://github.com/jinzhongjia/zig-kcp
 ```
 
-### 基本使用
+```zig
+// build.zig
+const kcp = b.dependency("kcp", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("kcp", kcp.module("kcp"));
+```
+
+## 使用
 
 ```zig
 const std = @import("std");
 const kcp = @import("kcp");
 
-// 1. 定义输出回调函数（用于发送底层数据包）
-fn outputCallback(buf: []const u8, k: *kcp.Kcp, user: ?*anyopaque) !i32 {
-    // 通过 UDP socket 发送数据
-    // 这里只是示例
-    return @as(i32, @intCast(buf.len));
-}
+const Udp = struct {
+    io: std.Io,
+    socket: std.Io.net.Socket,
+    peer: std.Io.net.IpAddress,
 
-pub fn main() !void {
-    const allocator = std.heap.page_allocator;
+    fn send(udp: *Udp, packet: []const u8) !void {
+        try udp.socket.send(udp.io, &udp.peer, packet);
+    }
+};
 
-    // 2. 创建 KCP 实例
-    const conv: u32 = 0x12345678; // 会话 ID，通信双方必须相同
-    const kcp_inst = try kcp.create(allocator, conv, null);
-    defer kcp.release(kcp_inst);
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    var udp: Udp = .{ ... };
 
-    // 3. 设置输出回调
-    kcp.setOutput(kcp_inst, &outputCallback);
+    // 双方必须使用相同的会话 id
+    var session: kcp.Session = try .init(init.gpa, 0x1234, .{
+        .mode = .fast,
+        .output = .init(&udp, Udp.send),
+    });
+    defer session.deinit();
 
-    // 4. 配置 KCP（可选）
-    // 参数: nodelay, interval, resend, nc
-    // 标准模式: setNodelay(0, 40, 0, 0)
-    // 快速模式: setNodelay(1, 10, 2, 1)
-    kcp.setNodelay(kcp_inst, 1, 10, 2, 1);
+    _ = try session.send("hello");
 
-    // 5. 发送数据
-    const message = "Hello, KCP!";
-    _ = try kcp.send(kcp_inst, message);
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        // 等待数据报，但不超过 KCP 的下一个截止时间
+        const now = kcp.now(io);
+        const wait = kcp.timeDiff(session.check(now), now);
+        const timeout: std.Io.Timeout = .{
+            .duration = .{ .raw = .fromMilliseconds(wait), .clock = .awake },
+        };
+        if (udp.socket.receiveTimeout(io, &buf, timeout)) |msg| {
+            try session.input(msg.data);
+        } else |err| if (err != error.Timeout) return err;
 
-    // 6. 定期更新（例如每 10ms）
-    const current = @as(u32, @intCast(std.time.milliTimestamp()));
-    try kcp.update(kcp_inst, current);
+        try session.update(kcp.now(io));
 
-    // 7. 接收底层数据包时调用 input
-    // const data = ...; // 从 UDP socket 接收的数据
-    // _ = try kcp.input(kcp_inst, data);
-
-    // 8. 读取接收到的数据
-    var buffer: [1024]u8 = undefined;
-    const len = try kcp.recv(kcp_inst, &buffer);
-    if (len > 0) {
-        std.debug.print("Received: {s}\n", .{buffer[0..@as(usize, @intCast(len))]});
+        while (session.recv(&buf)) |n| {
+            std.debug.print("got: {s}\n", .{buf[0..n]});
+        } else |_| {}
     }
 }
 ```
 
-## API 文档
+完整的多用户 UDP 聊天室服务端和客户端见 [`examples/`](examples)。
 
-### 创建和销毁
+## API
 
-#### `create(allocator, conv, user)`
+| | |
+|---|---|
+| `Session.init(gpa, conv, options)` / `deinit()` | 创建或销毁控制块。`Options`：`output`、`mode`、`mtu`、`snd_wnd`、`rcv_wnd`、`stream`。值可以自由移动。 |
+| `send(data) !usize` | 把消息加入发送队列，最多分成 127 片（`maxMessageSize()`）。错误：`EmptyData`、`MessageTooLarge`、`OutOfMemory`。发送失败时队列保持不变。 |
+| `recv(buf) !usize` | 读取下一条完整消息。错误：`NoData`、`BufferTooSmall`（见 `peekSize()`）。 |
+| `input(packet) !void` | 输入收到的数据报。错误：`Truncated`、`ConvMismatch`、`InvalidCommand`、`OutOfMemory`。 |
+| `update(now_ms)` | 驱动定时器并刷新。在 `check(now_ms)` 返回的时刻调用，或者每隔 `interval` 调用一次。 |
+| `flush()` | 立即发送待发的 ACK 和数据。 |
+| `setMode(mode)` / `setMtu(mtu)` / `setWindow(snd, rcv)` | 运行时重新配置。 |
+| `waitSnd()`、`peekSize()`、`isDead()` | 状态查询。 |
+| `kcp.now(io)` | 从 `std.Io` 读取单调毫秒时间，转成 KCP 使用的回绕 `u32` 时钟。 |
+| `kcp.peekConv(packet)` | 读取原始数据报的会话 id（用于多路分发）。 |
+| `kcp.Header` | 24 字节线上包头（`encode` / `decode`）。 |
 
-创建 KCP 实例
+### 模式
 
-- `allocator`: 内存分配器
-- `conv`: 会话 ID（conversation），通信双方必须相同
-- `user`: 用户自定义数据指针（可选）
+| 预设 | 等价 `ikcp_nodelay` | 适用场景 |
+|---|---|---|
+| `.default` | `(0, 100, 0, 0)` | ikcp 默认值 |
+| `.normal` | `(0, 40, 0, 0)` | 吞吐优先，类 TCP 退避 |
+| `.fast` | `(1, 20, 2, 1)` | 交互式流量 |
+| `.turbo` | `(1, 10, 2, 1)` | 最低延迟 |
 
-#### `release(kcp)`
+也可以自定义：`.{ .nodelay = .aggressive, .interval = 10, .fast_resend = 2, .congestion_control = false }`。
 
-释放 KCP 实例及其占用的资源
+## 构建命令
 
-### 配置函数
-
-#### `setOutput(kcp, callback)`
-
-设置输出回调函数，KCP 会通过此函数发送底层数据包
-
-```zig
-fn callback(buf: []const u8, kcp: *Kcp, user: ?*anyopaque) !i32
+```sh
+zig build test                 # 单元测试 + 在模拟丢包网络上的行为测试
+zig build test --fuzz          # 对 input 路径做覆盖率引导的模糊测试
+zig build conformance          # 与上游 ikcp.c 做差分测试
+zig build bench                # 微基准（ReleaseFast）
+zig build sim -- 5 60 125      # 对比各模式：丢包率%、RTT 最小/最大值，确定性虚拟时间
+zig build server -- 9999       # 聊天室服务端示例
+zig build client -- 127.0.0.1 9999
 ```
 
-#### `setNodelay(kcp, nodelay, interval, resend, nc)`
-
-配置 KCP 工作模式
-
-- `nodelay`: 0=禁用(默认), 1=启用
-- `interval`: 内部更新间隔（毫秒），默认 100ms
-- `resend`: 快速重传触发次数，0=禁用(默认)
-- `nc`: 0=正常拥塞控制(默认), 1=禁用拥塞控制
-
-**推荐配置：**
-
-- 普通模式：`setNodelay(0, 40, 0, 0)`
-- 快速模式：`setNodelay(1, 20, 2, 1)`
-- 极速模式：`setNodelay(1, 10, 2, 1)`
-
-#### `setMtu(kcp, mtu)`
-
-设置 MTU 大小，默认 1400 字节
-
-#### `wndsize(kcp, sndwnd, rcvwnd)`
-
-设置发送窗口和接收窗口大小
-
-- `sndwnd`: 发送窗口，默认 32
-- `rcvwnd`: 接收窗口，默认 128
-
-### 数据收发
-
-#### `send(kcp, buffer)`
-
-发送数据
-
-- 返回值：成功返回发送的字节数，失败返回负数
-
-#### `recv(kcp, buffer)`
-
-接收数据
-
-- 返回值：成功返回接收的字节数，失败返回负数
-  - `-1`: 接收队列为空
-  - `-2`: 数据包不完整
-  - `-3`: 缓冲区太小
-
-#### `input(kcp, data)`
-
-将底层数据包输入 KCP（例如从 UDP 接收到的数据）
-
-### 更新和检查
-
-#### `update(kcp, current)`
-
-更新 KCP 状态，需要定期调用（建议 10-100ms）
-
-- `current`: 当前时间戳（毫秒）
-
-#### `check(kcp, current)`
-
-检查下次应该调用 update 的时间
-
-- 返回值：下次 update 的时间戳（毫秒）
-
-### 其他
-
-#### `flush(kcp)`
-
-立即刷新待发送的数据
-
-#### `peeksize(kcp)`
-
-查看接收队列中下一个消息的大小
-
-#### `waitsnd(kcp)`
-
-获取等待发送的数据包数量
-
-#### `getconv(data)`
-
-从数据包中提取会话 ID
-
-## 构建和测试
-
-```bash
-# 运行单元测试
-zig build test
-
-# 运行性能基准测试
-zig build bench
-
-# 查看测试详情
-zig build test --summary all
-```
-
-## 工作原理
-
-KCP 是一个 ARQ（自动重传请求）协议，工作在应用层，需要配合 UDP 等不可靠传输协议使用。
-
-### 基本流程
-
-1. **发送端：**
-   - 调用 `send()` 将数据放入发送队列
-   - 调用 `update()` 触发 KCP 处理
-   - KCP 通过 output 回调发送数据包
-
-2. **接收端：**
-   - 从 UDP 收到数据包后调用 `input()`
-   - 调用 `recv()` 读取已重组的数据
-
-3. **定时器：**
-   - 定期调用 `update()` 处理超时重传、ACK 等
-
-### 协议头格式（24 字节）
+## 线上格式
 
 ```
-0               4       5       6       8       12      16      20      24
-+---------------+-------+-------+-------+-------+-------+-------+-------+
-|     conv      |  cmd  |  frg  |  wnd  |   ts  |   sn  |  una  |  len  |
-+---------------+-------+-------+-------+-------+-------+-------+-------+
+0               4       5       6       8 (字节)
++---------------+-------+-------+-------+
+|     conv      |  cmd  |  frg  |  wnd  |
++---------------+-------+-------+-------+   8
+|      ts       |      sn       |
++---------------+---------------+          16
+|      una      |      len      |
++---------------+---------------+          24
 ```
 
-- `conv`: 会话 ID (4 bytes)
-- `cmd`: 命令类型 (1 byte): PUSH, ACK, WASK, WINS
-- `frg`: 分片编号 (1 byte)
-- `wnd`: 窗口大小 (2 bytes)
-- `ts`: 时间戳 (4 bytes)
-- `sn`: 序列号 (4 bytes)
-- `una`: 未确认序列号 (4 bytes)
-- `len`: 数据长度 (4 bytes)
+所有字段均为小端序。`cmd` 取值为 `push` (81)、`ack` (82)、`wask` (83)、`wins` (84)。
 
-## 性能优化建议
+## 一致性测试
 
-1. **减少延迟：**
-   - 使用 `setNodelay(1, 10, 2, 1)` 配置
-   - 减小 `interval` 参数
-   - 启用快速重传
+`zig build conformance` 会编译上游 `ikcp.c`（未经修改，放在 [`vendor/ikcp`](vendor/ikcp)，对应提交 [`b1a7a21`](https://github.com/skywind3000/kcp/commit/b1a7a2101dcbb96017681a500d6b82bbe5a88766)），然后用相同的随机种子，让 C 实现和本库跑过同一个模拟网络。一共 54 个场景：各模式下的回显 RTT 测试，以及消息模式和流模式下的双向批量传输（消息大小随机，1 B–4 KiB），丢包率分别为 0/5/10%，延迟带抖动。
 
-2. **提高吞吐量：**
-   - 增大发送/接收窗口
-   - 增大 MTU（如果网络支持）
-   - 禁用拥塞控制（在可控网络环境）
+只有当两边发出的数据报完全相同（按哈希比较）、交付的数据也完全相同时，场景才算通过。每个数据报的丢包与延迟都从共享的随机数生成器中抽取，所以哪怕一个字节不同，之后的一切都会跟着不同。
 
-3. **降低 CPU 使用：**
-   - 适当增大 `interval` 参数
-   - 使用 `check()` 优化 `update()` 调用频率
+关于 ikcp README 中的经典数据（default 模式平均 RTT ≈ 740ms）：在同样的往返 10% 丢包模型下，当前上游 C 代码在 default 模式下约为 1.8–4.7 秒，本库与之完全一致。
 
-## 测试覆盖
+## 与 ikcp.c 的差异
 
-- ✅ 59 个单元测试
-- ✅ 100% API 覆盖
-- ✅ 模糊测试（随机输入、畸形包）
-- ✅ 压力测试（大数据、多包）
-- ✅ 边界测试（极值、回绕）
-- ✅ 性能基准测试
+以下差异只涉及一致性测试不会覆盖的输入：
 
-## 与原版 C 实现的区别
+- `send("")` 返回 `error.EmptyData`（C 版本会发送一条空消息）。
+- MTU 限制在 `[50, 65535]`，窗口最大 65535（包头的 `wnd` 字段为 16 位）。
+- RTT 采样钳制到 `rto_max`，RTO 退避使用饱和运算而不是回绕。
+- 重复的分片在分配内存之前就被丢弃。
+- 未实现可插拔拥塞控制钩子（`ikcp_setcc`）。
 
-1. **内存管理：**
-   - 使用 Zig 的 Allocator 进行内存管理
-   - 所有资源通过 defer 自动管理
+## 许可
 
-2. **数据结构：**
-   - 使用 `ArrayList` 替代 C 的链表
-   - 更简洁的内存布局
-
-3. **类型安全：**
-   - 强类型系统，避免类型转换错误
-   - 编译时检查溢出
-
-4. **错误处理：**
-   - 使用 Zig 的错误联合类型
-   - 明确的错误传播
-
-5. **模块化：**
-   - 代码分为多个模块（types, utils, codec, control, protocol）
-   - 更清晰的代码组织
-
-## 许可证
-
-本实现基于 skywind3000 的原始 KCP 协议实现。
-
-## 参考资料
-
-- [KCP 原始仓库](https://github.com/skywind3000/kcp)
+基于 skywind3000 的原始 KCP 协议。
